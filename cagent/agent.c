@@ -2088,6 +2088,193 @@ size_t agent_msg_text(const jv *m, sb_t *out)
 }
 
 
+static jv *agent_history_to_json(const adam_history_t *h)
+{
+    jv *history = jv_obj();
+    jv *messages = jv_arr();
+
+    for (size_t i = 0; h && i < h->count; i++) {
+        const adam_message_t *src = &h->items[i];
+        jv *message = jv_obj();
+        const char *role = src->role == ADAM_ROLE_USER ? "user" :
+                           src->role == ADAM_ROLE_TOOL ? "tool" : "assistant";
+
+        jv_obj_set_str(message, "role", role);
+        jv_obj_set_str(message, "content", src->content ? src->content : "");
+        if (src->role == ADAM_ROLE_TOOL) {
+            jv_obj_set_str(message, "tool_call_id",
+                           src->tool_call_id ? src->tool_call_id : "");
+        } else if (src->role == ADAM_ROLE_ASSISTANT) {
+            jv *calls = jv_arr();
+            for (size_t k = 0; k < src->tool_call_count; k++) {
+                const adam_tool_call_entry_t *call = &src->tool_calls[k];
+                jv *entry = jv_obj();
+                jv_obj_set_str(entry, "id", call->id ? call->id : "");
+                jv_obj_set_str(entry, "name", call->name ? call->name : "");
+                jv_obj_set_str(entry, "arguments",
+                               call->arguments_json ? call->arguments_json : "{}");
+                jv_arr_push(calls, entry);
+            }
+            if (src->tool_call_count)
+                jv_obj_set(message, "tool_calls", calls);
+            else
+                jv_free(calls);
+            if (src->reasoning_content && *src->reasoning_content)
+                jv_obj_set_str(message, "reasoning_content", src->reasoning_content);
+        }
+        jv_arr_push(messages, message);
+    }
+
+    jv_obj_set_int(history, "version", 1);
+    jv_obj_set(history, "messages", messages);
+    return history;
+}
+
+
+static size_t agent_history_entry_chars(const jv *message)
+{
+    const jv *calls = jv_obj_get(message, "tool_calls");
+    size_t chars = strlen(jv_get_str(message, "content")) +
+                   strlen(jv_get_str(message, "reasoning_content"));
+
+    for (size_t i = 0; calls && calls->k == JV_ARR && i < calls->n; i++) {
+        const jv *call = calls->item[i];
+        chars += strlen(jv_get_str(call, "name"));
+        chars += strlen(jv_get_str(call, "arguments"));
+    }
+    return chars;
+}
+
+
+static int agent_history_from_json(adam_history_t *h, const jv *history)
+{
+    const jv *messages = jv_obj_get(history, "messages");
+    size_t start, used_chars = 0, used_messages = 0;
+    int selected_groups = 0;
+
+    if (!h || !messages || messages->k != JV_ARR || !messages->n)
+        return 0;
+
+    /* Keep whole user turns so truncation cannot orphan a tool result. */
+    start = messages->n;
+    while (start > 0) {
+        size_t group_start = start - 1;
+        size_t group_chars = 0, group_messages = 0;
+        while (group_start > 0 &&
+               strcmp(jv_get_str(messages->item[group_start], "role"), "user") != 0)
+            group_start--;
+        if (strcmp(jv_get_str(messages->item[group_start], "role"), "user") != 0)
+            return 0;
+
+        for (size_t i = group_start; i < start; i++) {
+            const jv *message = messages->item[i];
+            const char *role = jv_get_str(message, "role");
+            if (strcmp(role, "user") != 0 &&
+                strcmp(role, "assistant") != 0 &&
+                strcmp(role, "tool") != 0)
+                return 0;
+            if (strcmp(role, "tool") == 0 &&
+                !*jv_get_str(message, "tool_call_id"))
+                return 0;
+            if (strcmp(role, "assistant") == 0) {
+                const jv *calls = jv_obj_get(message, "tool_calls");
+                if (calls && calls->k != JV_ARR)
+                    return 0;
+                for (size_t k = 0; calls && k < calls->n; k++) {
+                    const jv *call = calls->item[k];
+                    if (!*jv_get_str(call, "id") || !*jv_get_str(call, "name") ||
+                        !*jv_get_str(call, "arguments"))
+                        return 0;
+                }
+            }
+            group_chars += agent_history_entry_chars(message);
+            if (strcmp(role, "tool") != 0)
+                group_messages++;
+        }
+        for (size_t i = group_start; i < start; i++) {
+            const jv *message = messages->item[i];
+            const char *role = jv_get_str(message, "role");
+            if (strcmp(role, "assistant") == 0) {
+                const jv *calls = jv_obj_get(message, "tool_calls");
+                for (size_t k = 0; calls && k < calls->n; k++) {
+                    const char *id = jv_get_str(calls->item[k], "id");
+                    size_t matches = 0;
+                    for (size_t j = i + 1; j < start; j++) {
+                        const jv *result = messages->item[j];
+                        if (strcmp(jv_get_str(result, "role"), "tool") == 0 &&
+                            strcmp(jv_get_str(result, "tool_call_id"), id) == 0)
+                            matches++;
+                    }
+                    if (matches != 1)
+                        return 0;
+                }
+            } else if (strcmp(role, "tool") == 0) {
+                const char *id = jv_get_str(message, "tool_call_id");
+                size_t matches = 0;
+                for (size_t j = group_start; j < i; j++) {
+                    const jv *prior = messages->item[j];
+                    const jv *calls = jv_obj_get(prior, "tool_calls");
+                    for (size_t k = 0; calls && calls->k == JV_ARR && k < calls->n; k++) {
+                        if (strcmp(jv_get_str(calls->item[k], "id"), id) == 0)
+                            matches++;
+                    }
+                }
+                if (matches != 1)
+                    return 0;
+            }
+        }
+        if (selected_groups &&
+            (used_messages + group_messages > AGENT_HISTORY_MSGS ||
+             used_chars + group_chars > AGENT_HISTORY_CHARS))
+            break;
+        used_messages += group_messages;
+        used_chars += group_chars;
+        selected_groups++;
+        start = group_start;
+    }
+
+    for (size_t i = start; i < messages->n; i++) {
+        const jv *message = messages->item[i];
+        const char *role = jv_get_str(message, "role");
+        const char *content = jv_get_str(message, "content");
+        if (strcmp(role, "user") == 0) {
+            if (adam_history_append_user(h, content) != ADAM_OK)
+                return 0;
+        } else if (strcmp(role, "tool") == 0) {
+            if (adam_history_append_tool(h, content,
+                                         jv_get_str(message, "tool_call_id")) != ADAM_OK)
+                return 0;
+        } else {
+            const jv *calls_json = jv_obj_get(message, "tool_calls");
+            size_t call_count = calls_json && calls_json->k == JV_ARR
+                                    ? calls_json->n : 0;
+            adam_tool_call_t *calls = call_count
+                                          ? calloc(call_count, sizeof(*calls)) : NULL;
+            if (call_count && !calls)
+                return 0;
+            for (size_t k = 0; k < call_count; k++) {
+                const jv *call = calls_json->item[k];
+                calls[k].id = jv_get_str(call, "id");
+                calls[k].name = jv_get_str(call, "name");
+                calls[k].arguments_json = jv_get_str(call, "arguments");
+            }
+            if (adam_history_append_assistant(h, content, calls, call_count) != ADAM_OK) {
+                free(calls);
+                return 0;
+            }
+            free(calls);
+            if (*jv_get_str(message, "reasoning_content")) {
+                adam_message_t *last = &h->items[h->count - 1];
+                last->reasoning_content = strdup(jv_get_str(message, "reasoning_content"));
+                if (!last->reasoning_content)
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+
 void agent_load_history(adam_history_t *h, const char *session_id,
                                const char *skip_msg_id)
 {
@@ -2130,6 +2317,34 @@ void agent_load_history(adam_history_t *h, const char *session_id,
         pid = jv_get_str(m, "parent_id");
         status = jv_get_str(m, "status");
         role = jv_get_str(m, "role");
+
+        if (strcmp(status, "FINISHED") == 0 && strcmp(role, "ASSISTANT") == 0) {
+            jv *stored_plan = NULL;
+            jv *stored_msg = db_message(session_id, cur, NULL, &stored_plan);
+            const jv *agent = jv_obj_get(stored_plan, "agent");
+            const jv *provider_history = jv_obj_get(agent, "provider_history");
+            if (provider_history) {
+                adam_history_t *restored = adam_history_create();
+                if (restored && agent_history_from_json(restored, provider_history)) {
+                    h->items = restored->items;
+                    h->count = restored->count;
+                    h->capacity = restored->capacity;
+                    restored->items = NULL;
+                    restored->count = restored->capacity = 0;
+                    mock_log("[agent] restored structured provider history: %lu messages",
+                             (unsigned long)adam_history_count(h));
+                    adam_history_destroy(restored);
+                    jv_free(stored_msg);
+                    jv_free(stored_plan);
+                    jv_free(msgs);
+                    return;
+                }
+                adam_history_destroy(restored);
+                mock_log("[agent] stored provider history invalid; falling back to text history");
+            }
+            jv_free(stored_msg);
+            jv_free(stored_plan);
+        }
 
         if (strcmp(status, "FINISHED") == 0 &&
             (strcmp(role, "USER") == 0 || strcmp(role, "ASSISTANT") == 0)) {
@@ -2402,6 +2617,8 @@ static jv *agent_run_impl(jv *seed, stop_cell_t *stop, sstate_t *st, sock_t sse_
     jv_obj_set_str(agent, "answer", answer_src);
     jv_obj_set(agent, "turns", lc.turns);
     jv_obj_set_int(agent, "tokens", r.output_tokens);
+    if (!history_override && strcmp(final_status, "FINISHED") == 0)
+        jv_obj_set(agent, "provider_history", agent_history_to_json(h));
     if (lc.thinking.p && lc.thinking.len)
         jv_obj_set_str(agent, "thinking", lc.thinking.p);
 
