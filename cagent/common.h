@@ -552,10 +552,8 @@ int send_all(sock_t fd, const void *data, size_t len);
 int sse_emit(sock_t fd, const char *event, const jv *data);
 
 
-/* 把本地库里的会话历史塞进 adam history，保证多轮对话连续。
- * 只回放 FINISHED 的 USER/ASSISTANT 正文，最多 AGENT_HISTORY_MSGS 条 /
- * AGENT_HISTORY_CHARS 字符（从最近往回取）。当前这轮用户消息要跳过：
- * adam_run() 会把 prompt 自己追加成最后一条 user 消息。 */
+/* 恢复最近一条已完成 agent 回复里保存的 provider history；旧会话没有结构化快照时，
+ * 回退为 FINISHED 的 USER/ASSISTANT 正文。当前用户消息要跳过，adam_run() 会追加 prompt。 */
 #define AGENT_HISTORY_MSGS  40
 
 #define AGENT_HISTORY_CHARS 16000

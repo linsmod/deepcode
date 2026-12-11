@@ -91,6 +91,9 @@ webui ── POST /anthropic/v1/messages (stream=true)
 - shell 调用与结果按**原生工具消息**回灌：assistant 的 `server_tool_use` →
   `adam_history_append_assistant(tool_calls)`，结果的 `shell_tool_result` →
   `adam_history_append_tool(tool_use_id)`；
+- 已完成的 agent 回复会在内部 plan 中保存 provider history（含工具调用 ID/参数、
+  `role:"tool"` 结果及 provider 返回的 `reasoning_content`）；续聊时优先恢复这份结构化历史，
+  老消息没有快照时仍按文本历史回退；
 - 有工具块但没有正文的中断轮次也会保留（保留提问与工具记录）。
 
 ### 上限与兜底
